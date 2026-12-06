@@ -1,36 +1,44 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
-using Vouch.Application.Common.Interfaces;
+using Vouch.Application.Common;
 using Vouch.Application.Features.Matching;
 using Vouch.Domain.Entities;
 using Vouch.Domain.Enums;
 using Vouch.Domain.Services;
+using Vouch.Infrastructure.Persistence;
 using Vouch.Infrastructure.Security;
 
 namespace Vouch.Infrastructure.Services;
 
 public class MatchService : IMatchService
 {
-    private readonly IApplicationDbContext _context;
+    private readonly ApplicationDbContext _context;
     private readonly ILogger<MatchService> _logger;
     private readonly IMemoryCache _cache;
+    private readonly TimeProvider _clock;
     private readonly CampusBoundary? _boundary;
 
-    public MatchService(IApplicationDbContext context, ILogger<MatchService> logger, IMemoryCache cache, CampusBoundary? boundary = null)
+    public MatchService(
+        ApplicationDbContext context,
+        ILogger<MatchService> logger,
+        IMemoryCache cache,
+        TimeProvider? clock = null,
+        CampusBoundary? boundary = null)
     {
         _context = context;
         _logger = logger;
         _cache = cache;
+        _clock = clock ?? TimeProvider.System;
         _boundary = boundary;
     }
 
     public async Task<TodayConnectionResponse> GetTodayConnectionAsync(Guid userId, CancellationToken ct = default)
     {
         await MemberEligibility.RequireActiveAsync(_context, userId, ct);
-        // Step 24: Cache today's connection per user, invalidated at midnight or on RespondToMatchAsync
-        var today = DateOnly.FromDateTime(DateTime.UtcNow);
-        var cacheKey = $"match:{userId}:{today:yyyy-MM-dd}";
+        var now = _clock.GetUtcNow();
+        var today = DateOnly.FromDateTime(now.UtcDateTime);
+        var cacheKey = CacheKey(userId, today);
 
         if (_cache.TryGetValue(cacheKey, out TodayConnectionResponse? cached) && cached is not null)
         {
@@ -85,15 +93,12 @@ public class MatchService : IMatchService
                 SharedInterests: sharedInterests,
                 CompatibilityScore: existingMatch.CompatibilityScore,
                 Status: existingMatch.Status,
-                AbstractPhotoUrl: PhotoUrls.ForStage(matchedUser.OriginalPhotoUrl, matchedUser.Id, RevealClarityStage.Abstract0)
+                AbstractPhotoUrl: PhotoUrls.ForStage(matchedUser.OriginalPhotoUrl, matchedUser.Id, RevealClarityStage.Abstract0),
+                ResultingConversationId: existingMatch.ResultingConversationId
             );
 
             var matchResult = new TodayConnectionResponse(HasMatch: true, Match: matchDto, Reflection: null);
-
-            // Step 24: Cache until midnight so repeated GETs don't re-query the DB
-            var midnightForMatch = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(1), TimeSpan.Zero);
-            _cache.Set(cacheKey, matchResult, midnightForMatch);
-
+            CacheUntilCycleEnd(cacheKey, matchResult, now);
             return matchResult;
         }
 
@@ -119,85 +124,212 @@ public class MatchService : IMatchService
                 InterestCategory: "Philosophy");
 
         var result = new TodayConnectionResponse(HasMatch: false, Match: null, Reflection: reflectionDto);
-
-        // Cache result until midnight UTC (when the daily cycle resets)
-        var midnight = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(1), TimeSpan.Zero);
-        _cache.Set(cacheKey, result, midnight);
-
+        CacheUntilCycleEnd(cacheKey, result, now);
         return result;
     }
 
-    public async Task<bool> RespondToMatchAsync(Guid userId, Guid matchId, bool accept, CancellationToken ct = default)
+    public async Task<RespondMatchResponse> RespondToMatchAsync(Guid userId, Guid matchId, bool accept, CancellationToken ct = default)
     {
-        await MemberEligibility.RequireActiveAsync(_context, userId, ct);
-        var match = await _context.Matches.FirstOrDefaultAsync(m => m.Id == matchId, ct)
-            ?? throw new KeyNotFoundException("Match not found.");
-        if (match.UserAId != userId && match.UserBId != userId) throw new Vouch.Application.Common.EligibilityException("Match is unavailable.");
-        var peer = await ResourceAccess.RequirePeerAsync(_context, userId, match.UserAId == userId ? match.UserBId : match.UserAId, ct: ct);
-        if (peer.CampusId != match.CampusId || peer.IsSoftHiddenFromMatchmaking) throw new Vouch.Application.Common.EligibilityException("Match is unavailable.");
-        await MemberEligibility.RequireActiveAsync(_context, match.UserAId, ct);
-        await MemberEligibility.RequireActiveAsync(_context, match.UserBId, ct);
+        var campusId = await _context.Users.AsNoTracking()
+            .Where(u => u.Id == userId)
+            .Select(u => (Guid?)u.CampusId)
+            .SingleOrDefaultAsync(ct)
+            ?? throw new EligibilityException("Account is unavailable.");
 
-        if (match.UserAId != userId && match.UserBId != userId)
+        if (_boundary is not null) await _boundary.RequireAsync(_context, campusId, ct);
+
+        await using var transaction = await _context.Database.BeginTransactionAsync(ct);
+        // Consistent lock hierarchy (Campuses -> Matches) prevents deadlocks with other campus-locked mutations.
+        await _context.Database.ExecuteSqlInterpolatedAsync(
+            $"SELECT 1 FROM \"Campuses\" WHERE \"Id\" = {campusId} FOR UPDATE", ct);
+
+        var caller = await _context.Users.AsNoTracking().SingleOrDefaultAsync(u => u.Id == userId, ct)
+            ?? throw new EligibilityException("Account is unavailable.");
+        if (caller.CampusId != campusId)
+            throw new EligibilityException("Account campus changed; retry the request.");
+        SessionService.EnsureUsable(caller);
+        MemberEligibility.RequireActive(caller);
+        if (caller.IsSoftHiddenFromMatchmaking)
+            throw new EligibilityException("Match is unavailable.");
+
+        // Verify caller participation and campus before locking the match row so outsiders cannot probe foreign IDs.
+        var isParticipant = await _context.Matches.AsNoTracking()
+            .AnyAsync(m => m.Id == matchId && m.CampusId == campusId && (m.UserAId == userId || m.UserBId == userId), ct);
+        if (!isParticipant)
+            throw new EligibilityException("Match is unavailable.");
+
+        await _context.Database.ExecuteSqlInterpolatedAsync(
+            $"SELECT 1 FROM \"Matches\" WHERE \"Id\" = {matchId} FOR UPDATE", ct);
+
+        var match = await _context.Matches.SingleOrDefaultAsync(m => m.Id == matchId, ct)
+            ?? throw new EligibilityException("Match is unavailable.");
+        await _context.Entry(match).ReloadAsync(ct);
+
+        if (match.CampusId != campusId || (match.UserAId != userId && match.UserBId != userId))
+            throw new EligibilityException("Match is unavailable.");
+
+        var peerId = match.UserAId == userId ? match.UserBId : match.UserAId;
+        var peer = await ResourceAccess.RequirePeerAsync(_context, userId, peerId, ct: ct);
+        if (peer.CampusId != match.CampusId || peer.IsSoftHiddenFromMatchmaking)
+            throw new EligibilityException("Match is unavailable.");
+
+        var now = _clock.GetUtcNow();
+        var today = DateOnly.FromDateTime(now.UtcDateTime);
+
+        if (match.Status == MatchStatus.Expired || match.CycleDate != today)
+            throw new InvalidOperationException("This match has expired and can no longer be responded to.");
+
+        if (match.Status == MatchStatus.Rejected)
         {
-            throw new UnauthorizedAccessException("You are not a participant in this match.");
+            if (accept)
+                throw new InvalidOperationException("This match has been declined for this cycle.");
+
+            await transaction.CommitAsync(ct);
+            InvalidateMatchCache(match.UserAId, today);
+            InvalidateMatchCache(match.UserBId, today);
+            return new RespondMatchResponse(
+                MatchId: match.Id,
+                State: MatchResponseState.Rejected,
+                ConversationId: null,
+                Message: "Match declined for this cycle.");
+        }
+
+        if (match.Status == MatchStatus.Accepted)
+        {
+            if (!accept)
+                throw new InvalidOperationException("This match has already been mutually accepted.");
+
+            var existingConversationId = await ResolveExistingConversationIdAsync(match, ct)
+                ?? throw new InvalidOperationException("This match's conversation is no longer available.");
+
+            if (match.ResultingConversationId != existingConversationId)
+            {
+                match.ResultingConversationId = existingConversationId;
+                match.UpdatedAt = now;
+                await _context.SaveChangesAsync(ct);
+            }
+
+            await transaction.CommitAsync(ct);
+            InvalidateMatchCache(match.UserAId, today);
+            InvalidateMatchCache(match.UserBId, today);
+            return new RespondMatchResponse(
+                MatchId: match.Id,
+                State: MatchResponseState.Mutual,
+                ConversationId: existingConversationId,
+                Message: "Mutual connection established! Letter conversation unlocked.");
         }
 
         if (!accept)
         {
             match.Status = MatchStatus.Rejected;
+            match.UpdatedAt = now;
             await _context.SaveChangesAsync(ct);
-            _logger.LogInformation("Match rejected. MatchId={MatchId} UserId={UserId}", matchId, userId);
+            await transaction.CommitAsync(ct);
 
-            // Step 24: Invalidate cache for both participants
-            InvalidateMatchCache(match.UserAId);
-            InvalidateMatchCache(match.UserBId);
-            return false;
+            _logger.LogInformation("Match rejected. MatchId={MatchId} UserId={UserId}", match.Id, userId);
+            InvalidateMatchCache(match.UserAId, today);
+            InvalidateMatchCache(match.UserBId, today);
+
+            return new RespondMatchResponse(
+                MatchId: match.Id,
+                State: MatchResponseState.Rejected,
+                ConversationId: null,
+                Message: "Match declined for this cycle.");
         }
 
-        if (match.UserAId == userId) match.UserAAccepted = true;
-        if (match.UserBId == userId) match.UserBAccepted = true;
+        var isUserA = match.UserAId == userId;
+        var alreadyAcceptedByCaller = isUserA ? match.UserAAccepted : match.UserBAccepted;
+        if (isUserA) match.UserAAccepted = true;
+        else match.UserBAccepted = true;
 
-        // If both accepted -> create Conversation
         if (match.UserAAccepted && match.UserBAccepted)
         {
-            match.Status = MatchStatus.Accepted;
-
-            var conversation = new Conversation
+            var conversationId = await ResolveExistingConversationIdAsync(match, ct);
+            if (conversationId is null)
             {
-                UserAId = match.UserAId,
-                UserBId = match.UserBId,
-                Status = ConversationStatus.Active,
-                AdaptiveRevealThreshold = SlowBurnCalculator.DefaultThreshold
-            };
+                var conversation = new Conversation
+                {
+                    SourceMatchId = match.Id,
+                    UserAId = match.UserAId,
+                    UserBId = match.UserBId,
+                    Status = ConversationStatus.Active,
+                    AdaptiveRevealThreshold = SlowBurnCalculator.DefaultThreshold,
+                    CreatedAt = now,
+                    LastMessageAt = now
+                };
+                _context.Conversations.Add(conversation);
+                conversationId = conversation.Id;
+            }
 
-            _context.Conversations.Add(conversation);
-            match.ResultingConversationId = conversation.Id;
+            match.Status = MatchStatus.Accepted;
+            match.ResultingConversationId = conversationId;
+            match.UpdatedAt = now;
+            await _context.SaveChangesAsync(ct);
+            await transaction.CommitAsync(ct);
+
+            _logger.LogInformation("Match accepted — conversation started. MatchId={MatchId} ConversationId={ConversationId}",
+                match.Id, conversationId);
+            InvalidateMatchCache(match.UserAId, today);
+            InvalidateMatchCache(match.UserBId, today);
+
+            return new RespondMatchResponse(
+                MatchId: match.Id,
+                State: MatchResponseState.Mutual,
+                ConversationId: conversationId,
+                Message: "Mutual connection established! Letter conversation unlocked.");
         }
 
-        await _context.SaveChangesAsync(ct);
-        if (match.UserAAccepted && match.UserBAccepted)
-            _logger.LogInformation("Match accepted — conversation started. MatchId={MatchId} ConversationId={ConversationId}",
-                matchId, match.ResultingConversationId);
+        if (!alreadyAcceptedByCaller)
+        {
+            match.UpdatedAt = now;
+            await _context.SaveChangesAsync(ct);
+        }
 
-        // Step 24: Invalidate cache for both participants so next GET is fresh
-        InvalidateMatchCache(match.UserAId);
-        InvalidateMatchCache(match.UserBId);
+        await transaction.CommitAsync(ct);
+        if (!alreadyAcceptedByCaller)
+            _logger.LogInformation("Match acceptance recorded (pending partner). MatchId={MatchId} UserId={UserId}",
+                match.Id, userId);
 
-        return true;
+        InvalidateMatchCache(match.UserAId, today);
+        InvalidateMatchCache(match.UserBId, today);
+
+        return new RespondMatchResponse(
+            MatchId: match.Id,
+            State: MatchResponseState.Pending,
+            ConversationId: null,
+            Message: "Acceptance recorded. Waiting for your match to respond.");
+    }
+
+    private async Task<Guid?> ResolveExistingConversationIdAsync(DailyMatch match, CancellationToken ct)
+    {
+        if (match.ResultingConversationId is { } id &&
+            await _context.Conversations.AsNoTracking().AnyAsync(c => c.Id == id, ct))
+            return id;
+
+        return await _context.Conversations.AsNoTracking()
+            .Where(c => c.SourceMatchId == match.Id)
+            .Select(c => (Guid?)c.Id)
+            .SingleOrDefaultAsync(ct);
+    }
+
+    private static string CacheKey(Guid userId, DateOnly cycleDate) => $"match:{userId}:{cycleDate:yyyy-MM-dd}";
+
+    private void CacheUntilCycleEnd(string cacheKey, TodayConnectionResponse value, DateTimeOffset now)
+    {
+        var midnight = new DateTimeOffset(now.UtcDateTime.Date.AddDays(1), TimeSpan.Zero);
+        var ttl = midnight - now;
+        if (ttl > TimeSpan.Zero)
+            _cache.Set(cacheKey, value, ttl);
     }
 
     /// <summary>Step 24: Removes the today-connection cache entry for a specific user.</summary>
-    private void InvalidateMatchCache(Guid userId)
-    {
-        var today = DateOnly.FromDateTime(DateTime.UtcNow);
-        _cache.Remove($"match:{userId}:{today:yyyy-MM-dd}");
-    }
+    private void InvalidateMatchCache(Guid userId, DateOnly cycleDate)
+        => _cache.Remove(CacheKey(userId, cycleDate));
 
     public async Task GenerateDailyMatchesForCampusAsync(Guid campusId, CancellationToken ct = default)
     {
         if (_boundary is not null) await _boundary.RequireAsync(_context, campusId, ct);
-        var today = DateOnly.FromDateTime(DateTime.UtcNow);
+        var today = DateOnly.FromDateTime(_clock.GetUtcNow().UtcDateTime);
 
         // Active non-hidden users who are not in-incubation and not deletion requested
         var eligibleUsers = await _context.Users

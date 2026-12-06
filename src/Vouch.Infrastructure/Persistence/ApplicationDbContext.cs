@@ -248,6 +248,7 @@ public class ApplicationDbContext : DbContext, IApplicationDbContext
             builder.HasIndex(m => new { m.CampusId, m.CycleDate });
             builder.HasIndex(m => new { m.UserAId, m.CycleDate });
             builder.HasIndex(m => new { m.UserBId, m.CycleDate });
+            builder.HasIndex(m => m.ResultingConversationId).IsUnique();
 
             builder.HasOne(m => m.UserA)
                 .WithMany()
@@ -264,6 +265,11 @@ public class ApplicationDbContext : DbContext, IApplicationDbContext
         modelBuilder.Entity<Conversation>(builder =>
         {
             builder.HasKey(c => c.Id);
+            builder.HasOne<DailyMatch>()
+                .WithOne()
+                .HasForeignKey<Conversation>(c => c.SourceMatchId)
+                .OnDelete(DeleteBehavior.SetNull);
+
             builder.HasOne(c => c.UserA)
                 .WithMany()
                 .HasForeignKey(c => c.UserAId)

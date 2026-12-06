@@ -279,6 +279,9 @@ namespace Vouch.Infrastructure.Persistence.Migrations
                     b.Property<int>("QualifyingMessageCount")
                         .HasColumnType("integer");
 
+                    b.Property<Guid?>("SourceMatchId")
+                        .HasColumnType("uuid");
+
                     b.Property<int>("Status")
                         .HasColumnType("integer");
 
@@ -292,6 +295,9 @@ namespace Vouch.Infrastructure.Persistence.Migrations
                         .HasColumnType("uuid");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("SourceMatchId")
+                        .IsUnique();
 
                     b.HasIndex("UserAId");
 
@@ -349,6 +355,9 @@ namespace Vouch.Infrastructure.Persistence.Migrations
                         .HasColumnType("uuid");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("ResultingConversationId")
+                        .IsUnique();
 
                     b.HasIndex("CampusId", "CycleDate");
 
@@ -1114,6 +1123,11 @@ namespace Vouch.Infrastructure.Persistence.Migrations
 
             modelBuilder.Entity("Vouch.Domain.Entities.Conversation", b =>
                 {
+                    b.HasOne("Vouch.Domain.Entities.DailyMatch", null)
+                        .WithOne()
+                        .HasForeignKey("Vouch.Domain.Entities.Conversation", "SourceMatchId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
                     b.HasOne("Vouch.Domain.Entities.User", "UserA")
                         .WithMany()
                         .HasForeignKey("UserAId")

@@ -8,6 +8,11 @@ public static class MatchEndpoints
     public static IEndpointRouteBuilder MapMatchEndpoints(this IEndpointRouteBuilder app)
     {
         var group = app.MapGroup("/api/matches").WithTags("Matchmaking & Reflections").RequireAuthorization();
+        group.AddEndpointFilter(async (context, next) =>
+        {
+            context.HttpContext.Response.Headers.CacheControl = "no-store";
+            return await next(context);
+        });
 
         group.MapGet("/today", async (ClaimsPrincipal principal, IMatchService matchService, CancellationToken ct) =>
         {
@@ -25,19 +30,12 @@ public static class MatchEndpoints
             var userIdStr = principal.FindFirstValue(ClaimTypes.NameIdentifier);
             if (!Guid.TryParse(userIdStr, out var userId)) return Results.Unauthorized();
 
-            var acceptedBoth = await matchService.RespondToMatchAsync(userId, matchId, request.Accept, ct);
-            return Results.Ok(new
-            {
-                matchId,
-                accepted = request.Accept,
-                isMutualMatch = acceptedBoth,
-                message = acceptedBoth
-                    ? "Mutual connection established! Letter conversation unlocked."
-                    : "Response recorded."
-            });
+            var response = await matchService.RespondToMatchAsync(userId, matchId, request.Accept, ct);
+            return Results.Ok(response);
         })
+        .RequireRateLimiting("auth_standard")
         .WithName("RespondToMatch")
-        .WithSummary("Accept or decline today's connection");
+        .WithSummary("Accept or decline today's connection (returns explicit pending/mutual/rejected state and conversation ID)");
 
         group.MapPost("/campus/{campusId:guid}/generate-daily", async (Guid campusId, ClaimsPrincipal principal,
             Vouch.Application.Common.Interfaces.IApplicationDbContext db, IMatchService matchService, CancellationToken ct) =>

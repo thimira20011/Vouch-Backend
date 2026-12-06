@@ -4,6 +4,8 @@ namespace Vouch.Domain.Entities;
 
 public class Conversation : BaseEntity
 {
+    public Guid? SourceMatchId { get; set; }
+
     public Guid UserAId { get; set; }
     public User UserA { get; set; } = null!;
 
