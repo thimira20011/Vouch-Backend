@@ -27,8 +27,8 @@ This roadmap covers the defects identified in the review and the remaining SRS w
 | 11 | Correct moderation decisions and report review | Implemented; PostgreSQL/API checks and Supabase development upgrade passed |
 | 12 | Durable alerts and email deadlines | Implemented; PostgreSQL/API checks and Supabase development upgrade passed |
 | 13 | Private durable photos and staged reveal | Implemented; real-photo frontend/Alpine acceptance pending |
-| 14 | Complete account deletion within its deadline | Implemented on feature/step-14-account-deletion; shared database deployment pending |
-| 15 | Idempotent, concurrent-safe match acceptance | Pending |
+| 14 | Complete account deletion within its deadline | Implemented and merged to `main`; shared Supabase development upgrade pending |
+| 15 | Idempotent, concurrent-safe match acceptance | Implemented on `feature/step-15-match-acceptance`; shared database deployment pending |
 | 16 | Reliable daily generation and cache invalidation | Pending |
 | 17 | Correct pause/resume and inactivity lifecycle | Pending |
 | 18 | Reliable message counters and Architect reveal settings | Pending |
@@ -393,3 +393,19 @@ Verification:
 - Shared Supabase development was **not upgraded** and stays at Step 13. Apply `20261021175206_DurableAccountDeletion` when deploying the branch, following the verified backup/upgrade procedure. No production database, real user accounts, live email, application keys or existing external backup/log archives were changed. Production retention enforcement, alerts and offsite restore/outage drills remain Step 21 acceptance.
 
 Next implementation step: Step 15, idempotent concurrent-safe match acceptance. The [task checklist](task-progress.md) marks Step 14 implementation complete and lists shared database deployment separately.
+
+## Step 15 change record — 6 December 2026
+
+Implemented on `feature/step-15-match-acceptance`. `POST /api/matches/{matchId}/respond` now returns a typed `RespondMatchResponse` (`matchId`, explicit `state` enum: `Pending = 1` / `Mutual = 2` / `Rejected = 3`, `conversationId`, `message`) with `Cache-Control: no-store` and `auth_standard` rate limiting, replacing the ambiguous boolean response. `DailyMatchDto` also exposes `resultingConversationId` once mutually accepted.
+
+`MatchService.RespondToMatchAsync` runs inside a transaction acquiring campus and match row locks in canonical order (`Campuses -> Matches` `FOR UPDATE`) before re-reading the match row and enforcing participant membership, current verified/onboarded active status, campus match, soft-hidden exclusion, symmetric blocks, and cycle validity (`CycleDate == today` using `TimeProvider` and `Status != Expired`). Rejection is terminal for the cycle (idempotent on repeated declines; subsequent accepts fail with 409). First acceptance returns `Pending` with `conversationId = null`; second acceptance transitions to `Accepted`, creates one `Conversation` linked via `SourceMatchId`, and sets `ResultingConversationId`; repeated or simultaneous parallel accepts return `Mutual` with the same `conversationId` and never create additional conversations. Retroactive rejection after mutual acceptance returns 409. Both participants' match caches are invalidated on response.
+
+Migration `20261206133138_IdempotentMatchAcceptance` adds nullable `Conversations.SourceMatchId` with `FK_Conversations_Matches_SourceMatchId` (`ON DELETE SET NULL`), unique index `IX_Conversations_SourceMatchId`, and unique index `IX_Matches_ResultingConversationId`. Before creating those constraints, it clears dangling `Matches.ResultingConversationId` references, deduplicates any legacy duplicate conversation links (retaining the earliest match), and backfills `Conversations.SourceMatchId`. See [match acceptance](match-acceptance.md).
+
+Verification:
+
+- Full Release suite on disposable PostgreSQL 17.11: **296 passed** (77 unit, 219 integration), zero failed/skipped. The 9 new cases in `MatchAcceptanceTests` cover first/repeated/second accepts, post-mutual retries and decline conflict, simultaneous parallel accepts by both users and by the second user, terminal decline + idempotent retry, simultaneous accept vs decline, expired cycle/status and midnight rollover via controllable clock, outsider/foreign-campus/unknown-ID/incubation/soft-hidden/blocked/moved/suspended/deletion-requested denials, direct DB unique-index enforcement on both `IX_Conversations_SourceMatchId` and `IX_Matches_ResultingConversationId`, and upgrading from Step 14 (`20261021175206_DurableAccountDeletion`) with dangling/duplicate cleanup, `SourceMatchId` backfill, `LegacySchemaBaseline` verification, `DatabaseReadinessCheck`, and idempotent migration SQL.
+- Final Release build passed with zero warnings/errors; EF confirmed no pending model changes; Release publish excluded local secret settings and legacy photos.
+- Shared Supabase development was **not modified** and remains on Step 13. Apply Step 14 and Step 15 migrations through the reviewed backup/upgrade procedure when deploying.
+
+Next implementation step: Step 16, reliable daily generation, campus-aware scheduling, and complete cache invalidation.

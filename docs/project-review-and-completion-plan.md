@@ -4,7 +4,7 @@ Reviewed: 1 October 2026 (Asia/Colombo). Repository baseline: `79af63a`.
 
 Implementation follow-up: this document preserves the original review findings. Current completion status and verification records are maintained in [the fix roadmap](fix-roadmap.md). Step 13 now implements [private database photos and staged reveal](private-photos.md), with synthetic visual progression approved; real-photo frontend and deployment acceptance remain outstanding.
 
-Step 14 now implements [prompt account erasure, deadline/retry evidence and restore safety](account-deletion.md) on `feature/step-14-account-deletion`. See [task progress](task-progress.md) for completed Steps 1–14, remaining Steps 15–22 and the separate pending deployment of the branch migration.
+Step 14 implemented [prompt account erasure, deadline/retry evidence and restore safety](account-deletion.md) and was merged to `main`. Step 15 now implements [idempotent, concurrent-safe match acceptance](match-acceptance.md) on `feature/step-15-match-acceptance`. See [task progress](task-progress.md) for completed Steps 1–15, remaining Steps 16–22 and pending database deployments.
 
 ## Assessment
 

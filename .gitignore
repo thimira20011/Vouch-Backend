@@ -32,6 +32,7 @@ appsettings.Local.json
 !.env.example
 
 ## OS
+.codegraph/
 .test-runtime/
 TestResults/
 .DS_Store

@@ -13,4 +13,5 @@
 **/*.ledger
 **/logs
 **/wwwroot/photos
+.codegraph
 .test-runtime
